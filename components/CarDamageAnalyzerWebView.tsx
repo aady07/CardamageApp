@@ -2,12 +2,173 @@ import * as FileSystem from 'expo-file-system';
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Platform } from 'react-native';
 import { WebView } from 'react-native-webview';
+import { authService } from '../services/authService';
 import { ImageStorageService } from '../services/ImageStorageService';
 import { InspectionQueueManager } from '../services/InspectionQueueManager';
 import { logger } from '../utils/logger';
 
 interface CarDamageAnalyzerWebViewProps {
   onInspectionSaved?: (localInspectionId: string) => void;
+}
+
+// Helper function to decode base64 (for React Native compatibility)
+function decodeBase64(base64: string): string {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+  let output = '';
+  
+  base64 = base64.replace(/[^A-Za-z0-9\+\/\=]/g, '');
+  
+  for (let i = 0; i < base64.length; i += 4) {
+    const enc1 = chars.indexOf(base64.charAt(i));
+    const enc2 = chars.indexOf(base64.charAt(i + 1));
+    const enc3 = chars.indexOf(base64.charAt(i + 2));
+    const enc4 = chars.indexOf(base64.charAt(i + 3));
+    
+    const chr1 = (enc1 << 2) | (enc2 >> 4);
+    const chr2 = ((enc2 & 15) << 4) | (enc3 >> 2);
+    const chr3 = ((enc3 & 3) << 6) | enc4;
+    
+    output += String.fromCharCode(chr1);
+    
+    if (enc3 !== 64) {
+      output += String.fromCharCode(chr2);
+    }
+    if (enc4 !== 64) {
+      output += String.fromCharCode(chr3);
+    }
+  }
+  
+  return output;
+}
+
+// Helper function to upload image to S3 and call queue-image API
+async function uploadImageAndQueue(
+  base64Data: string,
+  carNumber: string,
+  imageType: string,
+  clientName: string = 'REFUX'
+): Promise<{ inspectionId: number }> {
+  try {
+    logger.log(`[QueueImage] Starting upload for ${imageType}, car: ${carNumber}`);
+    
+    // Get presigned URL
+    const fileName = `car_${carNumber}_${imageType}_${Date.now()}.jpg`;
+    let formData: string | URLSearchParams;
+    try {
+      formData = new URLSearchParams();
+      formData.append('fileName', fileName);
+      formData.append('contentType', 'image/jpeg');
+    } catch (e) {
+      formData = `fileName=${encodeURIComponent(fileName)}&contentType=${encodeURIComponent('image/jpeg')}`;
+    }
+
+    const formDataString = formData instanceof URLSearchParams ? formData.toString() : formData;
+    const accessToken = await authService.getAccessToken();
+    
+    if (!accessToken) {
+      throw new Error('No access token available');
+    }
+
+    // Get presigned URL using XMLHttpRequest
+    const presignedResponse = await new Promise<{ presignedUrl: string; s3Url: string }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const responseData = JSON.parse(xhr.responseText);
+            resolve(responseData);
+          } catch (parseError) {
+            reject(new Error(`Failed to parse response: ${xhr.responseText}`));
+          }
+        } else {
+          reject(new Error(`API request failed: ${xhr.status} - ${xhr.responseText}`));
+        }
+      };
+      
+      xhr.onerror = () => {
+        reject(new Error(`Network request failed: ${xhr.statusText || 'Unknown error'}`));
+      };
+      
+      xhr.ontimeout = () => {
+        reject(new Error('Request timeout'));
+      };
+      
+      xhr.open('POST', 'https://testing.aadybackend.site/api/get-upload-url', true);
+      xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+      xhr.setRequestHeader('Accept', 'application/json');
+      xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+      xhr.timeout = 30000;
+      xhr.send(formDataString);
+    });
+
+    const { presignedUrl, s3Url } = presignedResponse;
+    logger.log(`[QueueImage] Got presigned URL for ${imageType}`);
+
+    // Convert base64 to binary
+    const base64 = base64Data.startsWith('data:') 
+      ? base64Data.split(',')[1] 
+      : base64Data;
+    const base64DataClean = base64.replace(/\s/g, '');
+    const binaryString = global.atob ? global.atob(base64DataClean) : decodeBase64(base64DataClean);
+    const binaryData = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) {
+      binaryData[i] = binaryString.charCodeAt(i);
+    }
+
+    // Upload to S3
+    logger.log(`[QueueImage] Uploading to S3 for ${imageType}...`);
+    const uploadResponse = await fetch(presignedUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'image/jpeg',
+      },
+      body: binaryData,
+    });
+
+    if (!uploadResponse.ok) {
+      const errorText = await uploadResponse.text().catch(() => 'Unable to read error response');
+      throw new Error(`Failed to upload image: ${imageType} (Status: ${uploadResponse.status})`);
+    }
+
+    logger.log(`[QueueImage] Successfully uploaded ${imageType} to S3: ${s3Url}`);
+
+    // Call queue-image API
+    logger.log(`[QueueImage] Calling queue-image API for ${imageType}...`);
+    const requestBody = JSON.stringify({
+      carNumber,
+      imageUrl: s3Url,
+      imageType,
+      clientName,
+    });
+    
+    const queueResponse = await fetch('https://testing.aadybackend.site/api/manual-inspection/queue-image', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Authorization': `Bearer ${accessToken}`,
+      },
+      body: requestBody,
+    });
+
+    if (!queueResponse.ok) {
+      const errorText = await queueResponse.text().catch(() => 'Unable to read error response');
+      throw new Error(`Queue API request failed: ${queueResponse.status} - ${errorText}`);
+    }
+
+    const queueResponseData = await queueResponse.json();
+    logger.log(`[QueueImage] Successfully queued ${imageType}`, queueResponseData);
+    
+    // Return inspectionId from response
+    if (queueResponseData.inspectionId) {
+      return { inspectionId: queueResponseData.inspectionId };
+    }
+    throw new Error('No inspectionId in response');
+  } catch (error: any) {
+    logger.error(`[QueueImage] Error processing ${imageType}:`, error);
+    throw error;
+  }
 }
 
 export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> = ({
@@ -17,11 +178,53 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
   const imageStorage = useRef(new ImageStorageService());
   // Use singleton instance - ensures single database connection across app
   const queueManager = useRef(InspectionQueueManager.getInstance());
+  
+  // Track status of all 14 image queue calls
+  const imageQueueStatusRef = useRef<{
+    total: number;
+    completed: number;
+    failed: number;
+    inProgress: Set<string>;
+  }>({
+    total: 14,
+    completed: 0,
+    failed: 0,
+    inProgress: new Set(),
+  });
+
+  // Track completed inspections: carNumber -> { inspectionId, allQueued }
+  const completedInspectionsRef = useRef<Map<string, { inspectionId: number; allQueued: boolean }>>(new Map());
+  
+  const [imageQueueStatus, setImageQueueStatus] = useState<{
+    total: number;
+    completed: number;
+    failed: number;
+    inProgress: string[];
+  }>({
+    total: 14,
+    completed: 0,
+    failed: 0,
+    inProgress: [],
+  });
 
   useEffect(() => {
     // Initialize database when WebView mounts
     queueManager.current.initialize().catch((error) => {
       logger.error('❌ WebView: Database initialization failed:', error);
+    });
+    
+    // Reset queue status when component mounts (new inspection session)
+    imageQueueStatusRef.current = {
+      total: 14,
+      completed: 0,
+      failed: 0,
+      inProgress: new Set(),
+    };
+    setImageQueueStatus({
+      total: 14,
+      completed: 0,
+      failed: 0,
+      inProgress: [],
     });
   }, []);
 
@@ -133,6 +336,49 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
           if (window.ReactNativeWebView) {
             window.ReactNativeWebView.postMessage(JSON.stringify({
               type: 'triggerSync'
+            }));
+          }
+        },
+        
+        queueImage: function(carNumber, base64Data, imageType) {
+          return new Promise((resolve, reject) => {
+            const messageId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+            window.messageHandlers[messageId] = { resolve, reject };
+            
+            if (window.ReactNativeWebView) {
+              window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'queueImage',
+                messageId,
+                carNumber,
+                base64Data,
+                imageType
+              }));
+            } else {
+              reject(new Error('ReactNativeWebView not available'));
+            }
+          });
+        },
+        
+        getQueueStatus: function() {
+          return new Promise((resolve, reject) => {
+            const messageId = Date.now().toString() + Math.random().toString(36).substr(2, 9);
+            window.messageHandlers[messageId] = { resolve, reject };
+            
+            if (window.ReactNativeWebView) {
+              window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'getQueueStatus',
+                messageId
+              }));
+            } else {
+              reject(new Error('ReactNativeWebView not available'));
+            }
+          });
+        },
+        
+        resetQueue: function() {
+          if (window.ReactNativeWebView) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'resetQueue'
             }));
           }
         }
@@ -259,6 +505,26 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
             
             logger.log('✅ Inspection saved successfully:', localInspectionId);
             
+            // Check if this inspection was already fully queued via queue-image API
+            const carNumber = inspectionData.registrationNumber;
+            const completedInspection = completedInspectionsRef.current.get(carNumber);
+            
+            if (completedInspection?.allQueued && completedInspection.inspectionId) {
+              logger.log(`[QueueImage] ✅ All 14 images already queued for ${carNumber}, marking inspection as synced immediately`);
+              
+              // Mark as synced immediately since all images are already uploaded
+              try {
+                await queueManager.current.markInspectionAsSynced(
+                  localInspectionId,
+                  completedInspection.inspectionId
+                );
+                logger.log(`[QueueImage] ✅ Inspection ${localInspectionId} marked as synced (inspectionId: ${completedInspection.inspectionId})`);
+              } catch (markError: any) {
+                logger.error(`[QueueImage] ⚠️ Failed to mark as synced, but inspection is saved:`, markError);
+                // Continue anyway - inspection is saved, sync will happen later
+              }
+            }
+            
             webViewRef.current?.postMessage(
               JSON.stringify({
                 type: 'savePendingInspectionResponse',
@@ -338,6 +604,163 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
 
         case 'triggerSync': {
           await queueManager.current.triggerSync();
+          break;
+        }
+
+        case 'queueImage': {
+          const { carNumber, base64Data, imageType, messageId } = message;
+          
+          logger.log(`[QueueImage] 📥 Received image from webview:`, {
+            imageType,
+            carNumber,
+            dataLength: base64Data?.length || 0,
+            messageId,
+            currentStatus: {
+              completed: imageQueueStatusRef.current.completed,
+              failed: imageQueueStatusRef.current.failed,
+              inProgress: Array.from(imageQueueStatusRef.current.inProgress),
+            },
+          });
+          
+          // Mark as in progress immediately
+          imageQueueStatusRef.current.inProgress.add(imageType);
+          setImageQueueStatus({
+            total: imageQueueStatusRef.current.total,
+            completed: imageQueueStatusRef.current.completed,
+            failed: imageQueueStatusRef.current.failed,
+            inProgress: Array.from(imageQueueStatusRef.current.inProgress),
+          });
+          
+          // Process image in parallel (don't wait for previous ones)
+          uploadImageAndQueue(base64Data, carNumber, imageType)
+            .then((result) => {
+              logger.log(`[QueueImage] Successfully queued ${imageType} for ${carNumber}`);
+              
+              // Store inspectionId (all responses should have the same inspectionId)
+              if (result.inspectionId) {
+                const existing = completedInspectionsRef.current.get(carNumber);
+                if (!existing || existing.inspectionId !== result.inspectionId) {
+                  completedInspectionsRef.current.set(carNumber, {
+                    inspectionId: result.inspectionId,
+                    allQueued: false,
+                  });
+                }
+              }
+              
+              // Update status
+              imageQueueStatusRef.current.inProgress.delete(imageType);
+              imageQueueStatusRef.current.completed += 1;
+              
+              const newCompleted = imageQueueStatusRef.current.completed;
+              
+              logger.log(`[QueueImage] ✅ Status update: ${newCompleted}/14 completed, ${imageQueueStatusRef.current.failed} failed, ${imageQueueStatusRef.current.inProgress.size} in progress`);
+              
+              // Check if all 14 are done
+              if (newCompleted === 14) {
+                logger.log('[QueueImage] 🎉 All 14 images queued successfully! Inspection complete!');
+                
+                // Mark this inspection as fully queued
+                const inspectionInfo = completedInspectionsRef.current.get(carNumber);
+                if (inspectionInfo) {
+                  inspectionInfo.allQueued = true;
+                  logger.log(`[QueueImage] ✅ Marked inspection as fully queued: carNumber=${carNumber}, inspectionId=${inspectionInfo.inspectionId}`);
+                }
+                
+                // Notify webview that inspection is done
+                webViewRef.current?.postMessage(
+                  JSON.stringify({
+                    type: 'inspectionComplete',
+                    success: true,
+                  })
+                );
+              }
+              
+              setImageQueueStatus({
+                total: imageQueueStatusRef.current.total,
+                completed: imageQueueStatusRef.current.completed,
+                failed: imageQueueStatusRef.current.failed,
+                inProgress: Array.from(imageQueueStatusRef.current.inProgress),
+              });
+              
+              webViewRef.current?.postMessage(
+                JSON.stringify({
+                  type: 'queueImageResponse',
+                  messageId,
+                  success: true,
+                  imageType,
+                })
+              );
+            })
+            .catch((error: any) => {
+              logger.error(`[QueueImage] ❌ Failed to queue ${imageType}:`, error);
+              
+              // Update status
+              imageQueueStatusRef.current.inProgress.delete(imageType);
+              imageQueueStatusRef.current.failed += 1;
+              
+              logger.log(`[QueueImage] ⚠️ Status update after failure: ${imageQueueStatusRef.current.completed}/14 completed, ${imageQueueStatusRef.current.failed} failed, ${imageQueueStatusRef.current.inProgress.size} in progress`);
+              
+              setImageQueueStatus({
+                total: imageQueueStatusRef.current.total,
+                completed: imageQueueStatusRef.current.completed,
+                failed: imageQueueStatusRef.current.failed,
+                inProgress: Array.from(imageQueueStatusRef.current.inProgress),
+              });
+              
+              webViewRef.current?.postMessage(
+                JSON.stringify({
+                  type: 'queueImageResponse',
+                  messageId,
+                  success: false,
+                  error: error.message || 'Failed to queue image',
+                  imageType,
+                })
+              );
+            });
+          
+          break;
+        }
+
+        case 'getQueueStatus': {
+          const { messageId } = message;
+          const status = imageQueueStatusRef.current;
+          const isComplete = status.completed === 14;
+          const isPending = status.completed < 14 && status.inProgress.size > 0;
+          
+          webViewRef.current?.postMessage(
+            JSON.stringify({
+              type: 'getQueueStatusResponse',
+              messageId,
+              status: {
+                total: status.total,
+                completed: status.completed,
+                failed: status.failed,
+                inProgress: Array.from(status.inProgress),
+                isComplete,
+                isPending,
+              },
+            })
+          );
+          break;
+        }
+
+        case 'resetQueue': {
+          // Reset queue status for new inspection
+          imageQueueStatusRef.current = {
+            total: 14,
+            completed: 0,
+            failed: 0,
+            inProgress: new Set(),
+          };
+          setImageQueueStatus({
+            total: 14,
+            completed: 0,
+            failed: 0,
+            inProgress: [],
+          });
+          // Clear completed inspections for new inspection session
+          completedInspectionsRef.current.clear();
+          logger.log('[QueueImage] Queue status reset for new inspection');
           break;
         }
       }

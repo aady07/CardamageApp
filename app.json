@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Miraista",
-    "slug": "car-damage-analyzer",
+    "slug": "cardamage-analyzer",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/splash-icon.png",
@@ -63,9 +63,9 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "986289f1-5bb7-4073-9e26-183d022d7b79"
+        "projectId": "2956c0fd-1867-4445-83dc-f79013e93bc3"
       }
     },
-    "owner": "aady007"
+    "owner": "miraista-android"
   }
 }

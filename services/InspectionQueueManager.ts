@@ -560,6 +560,24 @@ export class InspectionQueueManager {
   }
 
   /**
+   * Mark an inspection as synced (used when all images are already queued via queue-image API)
+   */
+  async markInspectionAsSynced(localInspectionId: string, inspectionId: number): Promise<void> {
+    await this.ensureConnectionHealthy();
+    
+    if (!this.db) {
+      throw new Error('Database not available');
+    }
+
+    await this.db.runAsync(
+      'UPDATE pending_inspections SET synced = 1, inspection_id = ?, synced_at = ? WHERE local_inspection_id = ?',
+      [inspectionId, Date.now(), localInspectionId]
+    );
+    
+    logger.log(`✅ InspectionQueueManager: Marked inspection ${localInspectionId} as synced with inspectionId ${inspectionId}`);
+  }
+
+  /**
    * Get database connection with health check
    * Production-level: Always ensures connection is healthy before returning
    */
