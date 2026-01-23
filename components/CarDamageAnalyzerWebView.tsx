@@ -391,7 +391,7 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
             const baseUrl = `${FileSystem.bundleDirectory}assets/webview/`;
                 
                 setHtmlSource({ 
-              uri: bundlePath,
+              uri: `${bundlePath}?regNumber=${encodeURIComponent(regNumber)}`,
               baseUrl: baseUrl
                 });
                 return;
@@ -566,12 +566,13 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
               }));
             }
             
-            const originalLog = logger.log;
-            const originalError = logger.error;
-            const originalWarn = logger.warn;
+            // Override console.log, console.error, console.warn
+            const originalConsoleLog = console.log;
+            const originalConsoleError = console.error;
+            const originalConsoleWarn = console.warn;
             
-            logger.log = function(...args) {
-              originalLog.apply(console, args);
+            console.log = function(...args) {
+              originalConsoleLog.apply(console, args);
               if (window.ReactNativeWebView) {
                 try {
                   window.ReactNativeWebView.postMessage(JSON.stringify({
@@ -583,31 +584,81 @@ export const CarDamageAnalyzerWebView: React.FC<CarDamageAnalyzerWebViewProps> =
               }
             };
             
-            logger.error = function(...args) {
-              originalError.apply(console, args);
+            console.error = function(...args) {
+              originalConsoleError.apply(console, args);
               if (window.ReactNativeWebView) {
-                window.ReactNativeWebView.postMessage(JSON.stringify({
-                  type: 'console',
-                  level: 'error',
-                  message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
-                }));
+                try {
+                  window.ReactNativeWebView.postMessage(JSON.stringify({
+                    type: 'console',
+                    level: 'error',
+                    message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
+                  }));
+                } catch(e) {}
               }
             };
             
-            logger.warn = function(...args) {
-              originalWarn.apply(console, args);
+            console.warn = function(...args) {
+              originalConsoleWarn.apply(console, args);
               if (window.ReactNativeWebView) {
-                window.ReactNativeWebView.postMessage(JSON.stringify({
-                  type: 'console',
-                  level: 'warn',
-                  message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
-                }));
+                try {
+                  window.ReactNativeWebView.postMessage(JSON.stringify({
+                    type: 'console',
+                    level: 'warn',
+                    message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
+                  }));
+                } catch(e) {}
               }
             };
             
-            logger.log('✅ Console logging set up');
-            logger.log('📍 Document location:', window.location.href);
-            logger.log('📍 Document baseURI:', document.baseURI);
+            // Also override logger if it exists
+            if (typeof logger !== 'undefined') {
+              const originalLog = logger.log;
+              const originalError = logger.error;
+              const originalWarn = logger.warn;
+              
+              logger.log = function(...args) {
+                originalLog.apply(console, args);
+                if (window.ReactNativeWebView) {
+                  try {
+                    window.ReactNativeWebView.postMessage(JSON.stringify({
+                      type: 'console',
+                      level: 'log',
+                      message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
+                    }));
+                  } catch(e) {}
+                }
+              };
+              
+              logger.error = function(...args) {
+                originalError.apply(console, args);
+                if (window.ReactNativeWebView) {
+                  try {
+                    window.ReactNativeWebView.postMessage(JSON.stringify({
+                      type: 'console',
+                      level: 'error',
+                      message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
+                    }));
+                  } catch(e) {}
+                }
+              };
+              
+              logger.warn = function(...args) {
+                originalWarn.apply(console, args);
+                if (window.ReactNativeWebView) {
+                  try {
+                    window.ReactNativeWebView.postMessage(JSON.stringify({
+                      type: 'console',
+                      level: 'warn',
+                      message: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ')
+                    }));
+                  } catch(e) {}
+                }
+              };
+            }
+            
+            console.log('✅ Console logging set up');
+            console.log('📍 Document location:', window.location.href);
+            console.log('📍 Document baseURI:', document.baseURI);
           })();
           true;
         `;
